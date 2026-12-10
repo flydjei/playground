@@ -4,9 +4,10 @@ Google AI Studio(OpenAI 호환 엔드포인트)로 m4a · mp3 오디오를 한�
 
 ## 준비
 
+- Python 3.9 이상 (추가 패키지 설치 불필요, 표준 라이브러리만 사용)
+- ffmpeg / ffprobe 가 PATH 에 있어야 함 (macOS: `brew install ffmpeg`)
+
 ```bash
-pip install openai
-# ffmpeg / ffprobe 가 PATH 에 있어야 함 (macOS: brew install ffmpeg)
 cp config.example.json config.json   # api_key 입력
 ```
 
@@ -30,6 +31,7 @@ python transcribe.py 회의록.m4a
 | `request_interval_seconds` | | 요청 간 최소 간격(초), 기본 60 — TPM 10K 대응 |
 | `api_mode` | | `chat`(기본, chat/completions + input_audio) 또는 `transcriptions`(audio/transcriptions) |
 | `max_retries` | | 429 · 5xx · 연결 오류 재시도 횟수, 기본 5 |
+| `timeout_seconds` | | 요청 한 건의 응답 대기 한도(초), 기본 300 |
 
 ## vocabulary.txt
 
