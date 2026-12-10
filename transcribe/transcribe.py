@@ -7,7 +7,8 @@
 
 - config.json      : API 키 · 모델명 · 엔드포인트 (이 파일과 같은 폴더)
 - vocabulary.json  : 사용자 어휘 사전 (이 파일과 같은 폴더, 없으면 생략)
-- 결과는 화면에 출력하고, 오디오 파일과 같은 위치에 <파일명>.txt 로 저장한다.
+- 터미널에는 진행 단계만 표시하고, 결과는 오디오 파일과 같은 폴더에
+  transcribe_{YYYYMMDD}_{hhmmss+밀리초}.txt 로 저장한다.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -167,7 +169,7 @@ class Transcriber:
             return
         remain = self.interval - (time.monotonic() - self._last_request)
         if remain > 0:
-            print(f"  · 분당 토큰 한도(TPM) 대기 {remain:.0f}초…", file=sys.stderr)
+            log(f"  · 분당 토큰 한도(TPM) 대기 {remain:.0f}초…")
             time.sleep(remain)
 
     def _request(self, chunk: Path, prompt: str) -> str:
@@ -201,18 +203,15 @@ class Transcriber:
                 return self._request(chunk, prompt)
             except RateLimitError as e:
                 wait = _retry_after(e) or self.interval
-                print(f"  · 요청 한도 초과(429), {wait:.0f}초 후 재시도 ({attempt}/{self.max_retries})",
-                      file=sys.stderr)
+                log(f"  · 요청 한도 초과(429), {wait:.0f}초 후 재시도 ({attempt}/{self.max_retries})")
             except (APIConnectionError, APITimeoutError) as e:
                 wait = min(10 * attempt, 60)
-                print(f"  · 연결 오류: {e}. {wait}초 후 재시도 ({attempt}/{self.max_retries})",
-                      file=sys.stderr)
+                log(f"  · 연결 오류: {e}. {wait}초 후 재시도 ({attempt}/{self.max_retries})")
             except APIStatusError as e:
                 if e.status_code < 500:
                     sys.exit(f"API 오류 {e.status_code}: {e.message}")
                 wait = min(10 * attempt, 60)
-                print(f"  · 서버 오류 {e.status_code}, {wait}초 후 재시도 ({attempt}/{self.max_retries})",
-                      file=sys.stderr)
+                log(f"  · 서버 오류 {e.status_code}, {wait}초 후 재시도 ({attempt}/{self.max_retries})")
             if attempt < self.max_retries:
                 time.sleep(wait)
                 self._last_request = 0.0  # 이미 기다렸으므로 간격 대기 생략
@@ -239,38 +238,47 @@ def main() -> None:
     if audio.suffix.lower() not in SUPPORTED_EXTS:
         sys.exit(f"지원하지 않는 형식입니다: {audio.suffix} (m4a, mp3 만 지원)")
 
+    log(f"[1/5] 준비: {audio.name}")
     require_ffmpeg()
     cfg = load_config()
     vocab = load_vocabulary()
     chunk_seconds = int(cfg.get("chunk_seconds", DEFAULT_CHUNK_SECONDS))
+    log(f"  · 설정 읽음 — 모델: {cfg['model']}, 어휘 사전: {len(vocab)}개")
 
+    log("[2/5] 오디오 분석 중…")
     duration = get_duration(audio)
-    print(f"파일: {audio.name}  길이: {duration / 60:.1f}분  모델: {cfg['model']}"
-          f"  사전: {len(vocab)}개", file=sys.stderr)
+    log(f"  · 길이: {_mmss(duration)} ({duration / 60:.1f}분)")
 
     transcriber = Transcriber(cfg, vocab)
     texts: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="transcribe_") as tmp:
+        log(f"[3/5] 오디오 분할 중… ({chunk_seconds // 60}분 단위)")
         chunks = split_audio(audio, chunk_seconds, Path(tmp))
-        if len(chunks) > 1:
-            print(f"{chunk_seconds // 60}분 단위 {len(chunks)}개 조각으로 나눠 전사합니다.", file=sys.stderr)
+        log(f"  · {len(chunks)}개 조각 준비 완료")
 
+        log("[4/5] 전사 중…")
         for i, chunk in enumerate(chunks, 1):
             start = (i - 1) * chunk_seconds
             end = min(i * chunk_seconds, duration)
-            print(f"[{i}/{len(chunks)}] {_mmss(start)} ~ {_mmss(end)} 전사 중…", file=sys.stderr)
+            log(f"  · 조각 {i}/{len(chunks)} ({_mmss(start)} ~ {_mmss(end)}) 요청 중…")
             prev_tail = texts[-1][-CONTEXT_TAIL_CHARS:] if texts else ""
             text = transcriber.transcribe(chunk, prev_tail)
             if text:
                 texts.append(text)
+            log(f"  · 조각 {i}/{len(chunks)} 완료 ({len(text)}자)")
 
+    log("[5/5] 결과 저장 중…")
     result = "\n".join(texts).strip() + "\n"
-    out_path = audio.with_suffix(".txt")
+    now = datetime.now()
+    out_name = f"transcribe_{now:%Y%m%d}_{now:%H%M%S}{now.microsecond // 1000:03d}.txt"
+    out_path = audio.parent / out_name
     out_path.write_text(result, encoding="utf-8")
+    log(f"완료: {out_path} (총 {len(result.strip())}자)")
 
-    print(result)
-    print(f"저장 완료: {out_path}", file=sys.stderr)
+
+def log(message: str) -> None:
+    print(message, flush=True)
 
 
 def _mmss(seconds: float) -> str:

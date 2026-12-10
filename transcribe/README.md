@@ -16,7 +16,8 @@ cp config.example.json config.json   # api_key 입력
 python transcribe.py 회의록.m4a
 ```
 
-결과는 화면에 출력되고 `회의록.txt` 로 오디오와 같은 폴더에 저장된다.
+터미널에는 진행 단계(준비 → 분석 → 분할 → 전사 → 저장)만 표시되고, 전사 결과는 오디오와 같은 폴더에
+`transcribe_{YYYYMMDD}_{hhmmss+밀리초}.txt` 로 저장된다. (예: `transcribe_20261210_093156085.txt`)
 
 ## config.json
 
