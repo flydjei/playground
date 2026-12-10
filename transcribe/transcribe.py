@@ -256,8 +256,7 @@ class Transcriber:
             return
         remain = self.interval - (time.monotonic() - self._last_request)
         if remain > 0:
-            log(f"  · 분당 토큰 한도(TPM) 대기 {remain:.0f}초…")
-            time.sleep(remain)
+            countdown(remain, "  · 분당 토큰 한도(TPM) 대기 {}초…")
 
     def _request(self, chunk: Path, prompt: str) -> str:
         if self.api_mode == "transcriptions":
@@ -366,6 +365,27 @@ def main() -> None:
 
 def log(message: str) -> None:
     print(message, flush=True)
+
+
+def countdown(seconds: float, template: str) -> None:
+    """같은 줄에서 남은 초를 1초씩 줄여 보여 주고, 끝나면 그 줄을 지운다.
+
+    터미널이 아닌 곳(파일로 리다이렉트 등)에서는 아무것도 출력하지 않고 기다리기만 한다.
+    """
+    end = time.monotonic() + seconds
+    if not sys.stdout.isatty():
+        time.sleep(seconds)
+        return
+    width = 0
+    while (remain := end - time.monotonic()) > 0:
+        text = template.format(math.ceil(remain))
+        # 한글은 두 칸을 차지하므로 넉넉히 계산해, 이전 글자가 남지 않게 공백으로 덮는다
+        width = max(width, sum(2 if ord(c) > 0x2E80 else 1 for c in text))
+        sys.stdout.write("\r" + text.ljust(width))
+        sys.stdout.flush()
+        time.sleep(min(1.0, remain - math.floor(remain - 1e-9)) or 1.0)
+    sys.stdout.write("\r" + " " * width + "\r")
+    sys.stdout.flush()
 
 
 def _mmss(seconds: float) -> str:
