@@ -5,5 +5,6 @@
   "chunk_min_seconds": 300,
   "chunk_max_seconds": 330,
   "request_interval_seconds": 60,
+  "tpm_limit": 10000,
   "api_mode": "chat"
 }
