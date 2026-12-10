@@ -22,13 +22,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+import uuid
 from datetime import datetime
 from pathlib import Path
-
-try:
-    from openai import OpenAI, APIStatusError, APIConnectionError, APITimeoutError, RateLimitError
-except ImportError:
-    sys.exit("openai 패키지가 필요합니다:  pip install openai")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = SCRIPT_DIR / "config.json"
@@ -40,6 +38,7 @@ SUPPORTED_EXTS = {".m4a", ".mp3"}
 DEFAULT_CHUNK_SECONDS = 360        # TPM 10K 기준 분당 약 6분 → 6분 단위로 분할
 DEFAULT_REQUEST_INTERVAL = 60      # 요청 사이 최소 간격(초) — 분당 1요청
 DEFAULT_MAX_RETRIES = 5
+DEFAULT_TIMEOUT = 300               # 요청 한 건의 응답 대기 한도(초)
 CONTEXT_TAIL_CHARS = 200           # 앞 조각 끝부분을 다음 요청의 문맥으로 전달
 
 
@@ -180,14 +179,76 @@ def build_prompt(vocab: dict[str, list[str]], prev_tail: str) -> str:
 
 # ---------------------------------------------------------------- API 호출
 
+class ApiError(Exception):
+    """HTTP 오류 응답. status 가 None 이면 연결 · 시간 초과 오류."""
+
+    def __init__(self, status: int | None, message: str, retry_after: float | None = None):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.retry_after = retry_after
+
+
+def _post(url: str, api_key: str, body: bytes, content_type: str, timeout: float) -> dict:
+    """POST 요청을 보내고 JSON 응답을 돌려준다. 실패하면 ApiError."""
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": content_type,
+        "Accept": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(raw)
+            # Google 은 [{"error": ...}] 처럼 목록으로 감싸 보내기도 한다
+            if isinstance(detail, list) and detail:
+                detail = detail[0]
+            message = detail.get("error", {}).get("message") or raw
+        except (ValueError, AttributeError):
+            message = raw or e.reason
+        try:
+            retry_after = float(e.headers.get("Retry-After", ""))
+        except (TypeError, ValueError):
+            retry_after = None
+        raise ApiError(e.code, message.strip(), retry_after) from None
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        reason = getattr(e, "reason", e)
+        raise ApiError(None, str(reason)) from None
+    except json.JSONDecodeError:
+        raise ApiError(None, "응답을 JSON 으로 읽을 수 없습니다") from None
+
+
+def _multipart(fields: dict[str, str], file_field: str, file_path: Path) -> tuple[bytes, str]:
+    """multipart/form-data 본문을 만든다 (audio/transcriptions 용)."""
+    boundary = uuid.uuid4().hex
+    parts: list[bytes] = []
+    for name, value in fields.items():
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n".encode("utf-8")
+        )
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; '
+        f'filename="{file_path.name}"\r\nContent-Type: audio/mpeg\r\n\r\n'.encode("utf-8")
+    )
+    parts.append(file_path.read_bytes())
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
 class Transcriber:
     def __init__(self, cfg: dict, vocab: dict[str, list[str]]):
-        self.client = OpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"].rstrip("/"))
+        self.api_key = cfg["api_key"]
+        self.base_url = cfg["base_url"].rstrip("/")
         self.model = cfg["model"]
         self.vocab = vocab
         self.api_mode = cfg.get("api_mode", "chat")  # "chat" | "transcriptions"
         self.interval = float(cfg.get("request_interval_seconds", DEFAULT_REQUEST_INTERVAL))
         self.max_retries = int(cfg.get("max_retries", DEFAULT_MAX_RETRIES))
+        self.timeout = float(cfg.get("timeout_seconds", DEFAULT_TIMEOUT))
         self._last_request = 0.0
 
     def _wait_for_rate_limit(self) -> None:
@@ -200,25 +261,32 @@ class Transcriber:
 
     def _request(self, chunk: Path, prompt: str) -> str:
         if self.api_mode == "transcriptions":
-            with chunk.open("rb") as f:
-                res = self.client.audio.transcriptions.create(
-                    model=self.model, file=f, language="ko", prompt=prompt,
-                )
-            return (res.text or "").strip()
+            body, ctype = _multipart(
+                {"model": self.model, "language": "ko", "prompt": prompt, "response_format": "json"},
+                "file", chunk,
+            )
+            res = _post(f"{self.base_url}/audio/transcriptions", self.api_key, body, ctype, self.timeout)
+            return (res.get("text") or "").strip()
 
         audio_b64 = base64.b64encode(chunk.read_bytes()).decode("ascii")
-        res = self.client.chat.completions.create(
-            model=self.model,
-            temperature=0,
-            messages=[{
+        payload = {
+            "model": self.model,
+            "temperature": 0,
+            "messages": [{
                 "role": "user",
                 "content": [
                     {"type": "text", "text": prompt},
                     {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "mp3"}},
                 ],
             }],
-        )
-        return (res.choices[0].message.content or "").strip()
+        }
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        res = _post(f"{self.base_url}/chat/completions", self.api_key, body,
+                    "application/json", self.timeout)
+        try:
+            return (res["choices"][0]["message"].get("content") or "").strip()
+        except (KeyError, IndexError, TypeError):
+            raise ApiError(None, f"예상하지 못한 응답 형식: {str(res)[:300]}") from None
 
     def transcribe(self, chunk: Path, prev_tail: str) -> str:
         prompt = build_prompt(self.vocab, prev_tail)
@@ -227,29 +295,22 @@ class Transcriber:
             self._last_request = time.monotonic()
             try:
                 return self._request(chunk, prompt)
-            except RateLimitError as e:
-                wait = _retry_after(e) or self.interval
-                log(f"  · 요청 한도 초과(429), {wait:.0f}초 후 재시도 ({attempt}/{self.max_retries})")
-            except (APIConnectionError, APITimeoutError) as e:
-                wait = min(10 * attempt, 60)
-                log(f"  · 연결 오류: {e}. {wait}초 후 재시도 ({attempt}/{self.max_retries})")
-            except APIStatusError as e:
-                if e.status_code < 500:
-                    sys.exit(f"API 오류 {e.status_code}: {e.message}")
-                wait = min(10 * attempt, 60)
-                log(f"  · 서버 오류 {e.status_code}, {wait}초 후 재시도 ({attempt}/{self.max_retries})")
+            except ApiError as e:
+                if e.status == 429:
+                    wait, reason = e.retry_after or self.interval, "요청 한도 초과(429)"
+                elif e.status is None:
+                    wait, reason = min(10 * attempt, 60), f"연결 오류: {e.message}"
+                elif e.status >= 500:
+                    wait, reason = min(10 * attempt, 60), f"서버 오류 {e.status}"
+                else:
+                    sys.exit(f"API 오류 {e.status}: {e.message}")
             if attempt < self.max_retries:
+                log(f"  · {reason}, {wait:.0f}초 후 재시도 ({attempt}/{self.max_retries})")
                 time.sleep(wait)
                 self._last_request = 0.0  # 이미 기다렸으므로 간격 대기 생략
+            else:
+                log(f"  · {reason}")
         sys.exit(f"전사 실패: {chunk.name} — 재시도 {self.max_retries}회 초과")
-
-
-def _retry_after(err: APIStatusError) -> float | None:
-    try:
-        value = err.response.headers.get("retry-after")
-        return float(value) if value else None
-    except (AttributeError, ValueError):
-        return None
 
 
 # ---------------------------------------------------------------- main
