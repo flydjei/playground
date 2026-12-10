@@ -6,7 +6,7 @@
     python transcribe.py <오디오파일>
 
 - config.json      : API 키 · 모델명 · 엔드포인트 (이 파일과 같은 폴더)
-- vocabulary.json  : 사용자 어휘 사전 (이 파일과 같은 폴더, 없으면 생략)
+- vocabulary.txt   : 사용자 어휘 사전 — 줄바꿈 또는 쉼표로 구분 (이 파일과 같은 폴더, 없으면 생략)
 - 터미널에는 진행 단계만 표시하고, 결과는 오디오 파일과 같은 폴더에
   transcribe_{YYYYMMDD}_{hhmmss+밀리초}.txt 로 저장한다.
 """
@@ -31,7 +31,7 @@ except ImportError:
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = SCRIPT_DIR / "config.json"
-VOCAB_PATH = SCRIPT_DIR / "vocabulary.json"
+VOCAB_PATH = SCRIPT_DIR / "vocabulary.txt"
 
 SUPPORTED_EXTS = {".m4a", ".mp3"}
 
@@ -59,31 +59,24 @@ def load_config() -> dict:
 
 
 def load_vocabulary() -> list[str]:
-    """vocabulary.json 을 읽는다.
+    """vocabulary.txt 를 읽는다.
 
-    지원 형식:
-      ["용어1", "용어2"]
-      {"words": ["용어1", "용어2"]}
-      {"words": [{"word": "가비아", "description": "회사명"}]}
+    단어는 줄바꿈 또는 쉼표(,)로 구분한다. 빈 칸과 중복은 무시하고,
+    '#' 으로 시작하는 줄은 주석으로 건너뛴다.
     """
     if not VOCAB_PATH.exists():
         return []
-    try:
-        data = json.loads(VOCAB_PATH.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
-        sys.exit(f"vocabulary.json 형식 오류: {e}")
-
-    items = data.get("words", []) if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        sys.exit('vocabulary.json 은 목록이거나 {"words": [...]} 형식이어야 합니다.')
+    # utf-8-sig: 메모장 등이 붙이는 BOM 도 처리
+    text = VOCAB_PATH.read_text(encoding="utf-8-sig")
 
     words: list[str] = []
-    for item in items:
-        if isinstance(item, str) and item.strip():
-            words.append(item.strip())
-        elif isinstance(item, dict) and item.get("word"):
-            desc = item.get("description")
-            words.append(f"{item['word']} ({desc})" if desc else item["word"])
+    for line in text.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        for word in line.replace("，", ",").split(","):
+            word = word.strip()
+            if word and word not in words:
+                words.append(word)
     return words
 
 

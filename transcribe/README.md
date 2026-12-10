@@ -31,17 +31,15 @@ python transcribe.py 회의록.m4a
 | `api_mode` | | `chat`(기본, chat/completions + input_audio) 또는 `transcriptions`(audio/transcriptions) |
 | `max_retries` | | 429 · 5xx · 연결 오류 재시도 횟수, 기본 5 |
 
-## vocabulary.json
+## vocabulary.txt
 
 인식 품질을 높이기 위한 사용자 어휘 사전. 없으면 생략된다.
+단어는 **줄바꿈** 또는 **쉼표(,)** 로 구분하고, 두 방식을 섞어 써도 된다.
+`#` 으로 시작하는 줄은 주석으로 무시한다.
 
-```json
-{
-  "words": [
-    "가비아",
-    { "word": "IDC", "description": "인터넷 데이터 센터" }
-  ]
-}
+```text
+# 회사 · 서비스
+가비아, 하이웍스
+IDC
+쿠버네티스
 ```
-
-문자열 목록(`["가비아", "IDC"]`)만 써도 된다.
