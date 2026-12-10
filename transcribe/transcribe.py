@@ -6,7 +6,7 @@
     python transcribe.py <오디오파일>
 
 - config.json      : API 키 · 모델명 · 엔드포인트 (이 파일과 같은 폴더)
-- vocabulary.json  : 사용자 어휘 사전 (이 파일과 같은 폴더, 없으면 생략)
+- vocabulary.txt   : 사용자 어휘 사전 — 줄바꿈 또는 쉼표로 구분 (이 파일과 같은 폴더, 없으면 생략)
 - 터미널에는 진행 단계만 표시하고, 결과는 오디오 파일과 같은 폴더에
   transcribe_{YYYYMMDD}_{hhmmss+밀리초}.txt 로 저장한다.
 """
@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -31,7 +32,7 @@ except ImportError:
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = SCRIPT_DIR / "config.json"
-VOCAB_PATH = SCRIPT_DIR / "vocabulary.json"
+VOCAB_PATH = SCRIPT_DIR / "vocabulary.txt"
 
 SUPPORTED_EXTS = {".m4a", ".mp3"}
 
@@ -58,33 +59,52 @@ def load_config() -> dict:
     return cfg
 
 
-def load_vocabulary() -> list[str]:
-    """vocabulary.json 을 읽는다.
+def load_vocabulary() -> dict[str, list[str]]:
+    """vocabulary.txt 를 읽어 {표기: [발음, ...]} 로 돌려준다.
 
-    지원 형식:
-      ["용어1", "용어2"]
-      {"words": ["용어1", "용어2"]}
-      {"words": [{"word": "가비아", "description": "회사명"}]}
+    - 단어는 줄바꿈 또는 쉼표(,)로 구분한다.
+    - "표기(발음)" 으로 쓰면 괄호 안을 발음으로 본다. 발음이 여럿이면
+      "K8s(케이에잇에스/쿠버네티스)" 처럼 / 로 나눈다 (괄호 안 쉼표도 허용).
+    - 빈 칸은 무시하고, 같은 표기가 다시 나오면 발음을 합친다.
+    - '#' 으로 시작하는 줄은 주석으로 건너뛴다.
     """
+    vocab: dict[str, list[str]] = {}
     if not VOCAB_PATH.exists():
-        return []
-    try:
-        data = json.loads(VOCAB_PATH.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
-        sys.exit(f"vocabulary.json 형식 오류: {e}")
+        return vocab
+    # utf-8-sig: 메모장 등이 붙이는 BOM 도 처리
+    text = VOCAB_PATH.read_text(encoding="utf-8-sig")
+    text = text.replace("，", ",").replace("（", "(").replace("）", ")")
 
-    items = data.get("words", []) if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        sys.exit('vocabulary.json 은 목록이거나 {"words": [...]} 형식이어야 합니다.')
+    for line in text.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        for entry in _split_outside_parens(line):
+            m = re.fullmatch(r"(.+?)\s*\((.*)\)", entry)
+            if m:
+                term = m.group(1).strip()
+                sounds = [x.strip() for x in re.split(r"[/,]", m.group(2)) if x.strip()]
+            else:
+                term, sounds = entry, []
+            known = vocab.setdefault(term, [])
+            known.extend(x for x in sounds if x not in known and x != term)
+    return vocab
 
-    words: list[str] = []
-    for item in items:
-        if isinstance(item, str) and item.strip():
-            words.append(item.strip())
-        elif isinstance(item, dict) and item.get("word"):
-            desc = item.get("description")
-            words.append(f"{item['word']} ({desc})" if desc else item["word"])
-    return words
+
+def _split_outside_parens(line: str) -> list[str]:
+    """괄호 밖의 쉼표로만 나눈다."""
+    parts, buf, depth = [], [], 0
+    for ch in line:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return [p.strip() for p in parts if p.strip()]
 
 
 # ---------------------------------------------------------------- 오디오 처리
@@ -133,7 +153,7 @@ def split_audio(path: Path, chunk_seconds: int, out_dir: Path) -> list[Path]:
 
 # ---------------------------------------------------------------- 프롬프트
 
-def build_prompt(vocab: list[str], prev_tail: str) -> str:
+def build_prompt(vocab: dict[str, list[str]], prev_tail: str) -> str:
     lines = [
         "다음 오디오를 한국어로 정확하게 전사하세요.",
         "- 들리는 말을 그대로 받아 적고, 요약·번역·해설을 하지 마세요.",
@@ -141,10 +161,16 @@ def build_prompt(vocab: list[str], prev_tail: str) -> str:
         "- 문장 부호를 자연스럽게 넣고, 의미 단위로 줄을 바꾸세요.",
         "- 말이 없는 구간은 출력하지 마세요.",
     ]
-    if vocab:
+    mapped = {t: s for t, s in vocab.items() if s}
+    plain = [t for t, s in vocab.items() if not s]
+    if mapped:
         lines.append("")
-        lines.append("아래 용어가 등장할 수 있습니다. 해당 발음이 들리면 이 표기를 그대로 사용하세요:")
-        lines.extend(f"- {w}" for w in vocab)
+        lines.append("아래 발음이 들리면 오른쪽 표기로 적으세요 (괄호나 발음은 덧붙이지 마세요):")
+        lines.extend(f"- {' / '.join(f'「{x}」' for x in s)} → {t}" for t, s in mapped.items())
+    if plain:
+        lines.append("")
+        lines.append("아래 용어가 등장할 수 있습니다. 해당 용어가 들리면 이 표기를 그대로 사용하세요:")
+        lines.extend(f"- {t}" for t in plain)
     if prev_tail:
         lines.append("")
         lines.append("참고: 이 오디오는 앞 구간에 이어지며, 앞 구간은 다음과 같이 끝났습니다 (다시 출력하지 마세요):")
@@ -155,7 +181,7 @@ def build_prompt(vocab: list[str], prev_tail: str) -> str:
 # ---------------------------------------------------------------- API 호출
 
 class Transcriber:
-    def __init__(self, cfg: dict, vocab: list[str]):
+    def __init__(self, cfg: dict, vocab: dict[str, list[str]]):
         self.client = OpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"].rstrip("/"))
         self.model = cfg["model"]
         self.vocab = vocab
