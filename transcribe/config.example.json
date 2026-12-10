@@ -1,0 +1,8 @@
+{
+  "api_key": "YOUR_GOOGLE_AI_STUDIO_API_KEY",
+  "model": "gemini-3.5-transcribe",
+  "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+  "chunk_seconds": 360,
+  "request_interval_seconds": 60,
+  "api_mode": "chat"
+}
