@@ -44,6 +44,11 @@ QUIET_SPAN_FRAMES = 8              # 이 프레임 수(400ms) 동안 평균이 �
 DEFAULT_REQUEST_INTERVAL = 60      # 요청 사이 최소 간격(초) — 분당 1요청
 DEFAULT_MAX_RETRIES = 5
 DEFAULT_TIMEOUT = 300               # 요청 한 건의 응답 대기 한도(초)
+DEFAULT_TPM_LIMIT = 10_000         # 분당 토큰 한도 — 조각당 예상 토큰 점검에 사용
+DEFAULT_TOKENS_PER_SECOND = 28     # 오디오 1초당 토큰 추정치 (10K 토큰 ≈ 6분 기준)
+DEFAULT_MAX_REQUEST_MB = 20        # 요청 본문 크기 경고 기준(MB)
+MIN_RATE_LIMIT_WAIT = 60           # 429 를 받으면 서버가 시간을 알려 주지 않는 한 최소 이만큼 기다림
+AUDIO_BITRATE_KBPS = 48            # 조각 mp3 비트레이트
 CONTEXT_TAIL_CHARS = 200           # 앞 조각 끝부분을 다음 요청의 문맥으로 전달
 
 
@@ -195,7 +200,7 @@ def split_audio(path: Path, segments: list[tuple[float, float]], out_dir: Path) 
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
             "-i", str(path),
-            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
+            "-vn", "-ac", "1", "-ar", "16000", "-b:a", f"{AUDIO_BITRATE_KBPS}k",
             str(out),
         ]
         result = subprocess.run(cmd, capture_output=True, text=True)
@@ -239,6 +244,17 @@ def build_prompt(vocab: dict[str, list[str]], prev_tail: str) -> str:
 
 
 # ---------------------------------------------------------------- API 호출
+
+class TranscribeError(Exception):
+    """더 진행할 수 없는 오류. main 에서 받아 지금까지의 결과를 저장하고 끝낸다.
+
+    partial_text 가 있으면 (출력 길이 상한으로 잘린 응답 등) 그 조각의 받은 부분이다.
+    """
+
+    def __init__(self, message: str, partial_text: str = ""):
+        super().__init__(message)
+        self.partial_text = partial_text
+
 
 class ApiError(Exception):
     """HTTP 오류 응답. status 가 None 이면 연결 · 시간 초과 오류."""
@@ -310,6 +326,7 @@ class Transcriber:
         self.interval = float(cfg.get("request_interval_seconds", DEFAULT_REQUEST_INTERVAL))
         self.max_retries = int(cfg.get("max_retries", DEFAULT_MAX_RETRIES))
         self.timeout = float(cfg.get("timeout_seconds", DEFAULT_TIMEOUT))
+        self.max_output_tokens = cfg.get("max_output_tokens")  # 지정하지 않으면 모델 기본값
         self._last_request = 0.0
 
     def wait_for_rate_limit(self) -> None:
@@ -341,13 +358,24 @@ class Transcriber:
                 ],
             }],
         }
+        if self.max_output_tokens:
+            payload["max_tokens"] = int(self.max_output_tokens)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         res = _post(f"{self.base_url}/chat/completions", self.api_key, body,
                     "application/json", self.timeout)
         try:
-            return (res["choices"][0]["message"].get("content") or "").strip()
+            choice = res["choices"][0]
+            text = (choice["message"].get("content") or "").strip()
         except (KeyError, IndexError, TypeError):
             raise ApiError(None, f"예상하지 못한 응답 형식: {str(res)[:300]}") from None
+        if str(choice.get("finish_reason", "")).lower() in ("length", "max_tokens"):
+            raise TranscribeError(
+                "응답이 모델의 출력 길이 상한에 걸려 중간에 잘렸습니다. "
+                "config.json 의 chunk_min_seconds · chunk_max_seconds 를 줄이거나 "
+                "max_output_tokens 를 늘리세요.",
+                partial_text=text,
+            )
+        return text
 
     def transcribe(self, chunk: Path, prev_tail: str) -> str:
         prompt = build_prompt(self.vocab, prev_tail)
@@ -358,20 +386,22 @@ class Transcriber:
                 return self._request(chunk, prompt)
             except ApiError as e:
                 if e.status == 429:
-                    wait, reason = e.retry_after or self.interval, "요청 한도 초과(429)"
+                    # 서버가 알려 준 시간이 있으면 따르고, 없으면 최소 1분 (분당 한도가 풀리는 시간)
+                    wait = e.retry_after if e.retry_after else max(self.interval, MIN_RATE_LIMIT_WAIT)
+                    reason = "요청 한도 초과(429)"
                 elif e.status is None:
                     wait, reason = min(10 * attempt, 60), f"연결 오류: {e.message}"
                 elif e.status >= 500:
                     wait, reason = min(10 * attempt, 60), f"서버 오류 {e.status}"
                 else:
-                    sys.exit(f"API 오류 {e.status}: {e.message}")
+                    raise TranscribeError(f"API 오류 {e.status}: {e.message}") from None
             if attempt < self.max_retries:
                 log(f"  · {reason}, {wait:.0f}초 후 재시도 ({attempt}/{self.max_retries})")
                 time.sleep(wait)
                 self._last_request = 0.0  # 이미 기다렸으므로 간격 대기 생략
             else:
                 log(f"  · {reason}")
-        sys.exit(f"전사 실패: {chunk.name} — 재시도 {self.max_retries}회 초과")
+        raise TranscribeError(f"재시도 {self.max_retries}회를 모두 실패했습니다")
 
 
 # ---------------------------------------------------------------- main
@@ -399,6 +429,7 @@ def main() -> None:
     log("[2/5] 오디오 분석 중…")
     duration = get_duration(audio)
     log(f"  · 길이: {_mmss(duration)} ({duration / 60:.1f}분)")
+    check_chunk_limits(cfg, min(duration, max_sec))
 
     transcriber = Transcriber(cfg, vocab)
     texts: list[str] = []
@@ -412,22 +443,71 @@ def main() -> None:
         log(f"  · {len(chunks)}개 조각 준비 완료")
 
         log("[4/5] 전사 중…")
-        for i, (chunk, (start, end)) in enumerate(zip(chunks, segments), 1):
-            transcriber.wait_for_rate_limit()  # 대기를 먼저 끝내고 '요청 중'을 표시
-            log(f"  · 조각 {i}/{len(chunks)} ({_mmss(start)} ~ {_mmss(end)}) 요청 중…")
-            prev_tail = texts[-1][-CONTEXT_TAIL_CHARS:] if texts else ""
-            text = transcriber.transcribe(chunk, prev_tail)
-            if text:
-                texts.append(text)
-            log(f"  · 조각 {i}/{len(chunks)} 완료 ({len(text)}자)")
+        try:
+            for i, (chunk, (start, end)) in enumerate(zip(chunks, segments), 1):
+                transcriber.wait_for_rate_limit()  # 대기를 먼저 끝내고 '요청 중'을 표시
+                log(f"  · 조각 {i}/{len(chunks)} ({_mmss(start)} ~ {_mmss(end)}) 요청 중…")
+                prev_tail = texts[-1][-CONTEXT_TAIL_CHARS:] if texts else ""
+                text = transcriber.transcribe(chunk, prev_tail)
+                if text:
+                    texts.append(text)
+                log(f"  · 조각 {i}/{len(chunks)} 완료 ({len(text)}자)")
+        except (TranscribeError, KeyboardInterrupt) as e:
+            if isinstance(e, KeyboardInterrupt):
+                reason = "사용자가 중단함 (Ctrl+C)"
+            else:
+                reason = str(e)
+                if e.partial_text:
+                    texts.append(e.partial_text)
+            log("")
+            log(f"중단: 조각 {i}/{len(chunks)} ({_mmss(start)} ~ {_mmss(end)}) — {reason}")
+            if texts:
+                out_path = save_result(audio, texts, suffix="_partial")
+                log(f"  · 여기까지의 결과를 저장했습니다: {out_path}")
+            sys.exit(1)
 
     log("[5/5] 결과 저장 중…")
-    result = "\n".join(texts).strip() + "\n"
+    out_path = save_result(audio, texts)
+    total = sum(len(t) for t in texts)
+    log(f"완료: {out_path} (총 {total}자)")
+
+
+def check_chunk_limits(cfg: dict, longest: float) -> None:
+    """가장 긴 조각 기준으로 예상 토큰과 요청 크기를 점검한다.
+
+    TPM 을 넘으면 그 요청은 계속 429 를 받으므로 시작 전에 멈추고,
+    한도에 가깝거나 요청이 클 때는 경고만 한다.
+    """
+    tpm = float(cfg.get("tpm_limit", DEFAULT_TPM_LIMIT))
+    per_sec = float(cfg.get("audio_tokens_per_second", DEFAULT_TOKENS_PER_SECOND))
+    max_mb = float(cfg.get("max_request_mb", DEFAULT_MAX_REQUEST_MB))
+
+    tokens = longest * per_sec
+    mb = longest * AUDIO_BITRATE_KBPS * 1000 / 8 / 1_000_000
+    if cfg.get("api_mode", "chat") != "transcriptions":
+        mb *= 4 / 3  # chat 방식은 오디오를 base64 로 감싸 보낸다
+    ratio = tokens / tpm
+
+    log(f"  · 조각당 예상 (최대 {_mmss(longest)}): 약 {tokens / 1000:.1f}K 토큰 "
+        f"(TPM {tpm / 1000:g}K의 {ratio:.0%}), 요청 크기 약 {mb:.1f}MB")
+    if ratio > 1:
+        sys.exit(
+            f"조각 하나의 예상 토큰({tokens / 1000:.1f}K)이 TPM 한도({tpm / 1000:g}K)를 넘습니다. "
+            "config.json 의 chunk_max_seconds 를 줄이거나 tpm_limit 을 확인하세요."
+        )
+    if ratio > 0.95:
+        log("  · 경고: 예상 토큰이 TPM 한도에 가깝습니다. 429 가 반복되면 chunk_max_seconds 를 줄이세요.")
+    if mb > max_mb:
+        log(f"  · 경고: 요청 크기가 {max_mb:g}MB 를 넘습니다. 거부되면 chunk_max_seconds 를 줄이세요.")
+
+
+def save_result(audio: Path, texts: list[str], suffix: str = "") -> Path:
+    """오디오와 같은 폴더에 transcribe_{YYYYMMDD}_{hhmmss+밀리초}{suffix}.txt 로 저장한다."""
     now = datetime.now()
-    out_name = f"transcribe_{now:%Y%m%d}_{now:%H%M%S}{now.microsecond // 1000:03d}.txt"
-    out_path = audio.parent / out_name
-    out_path.write_text(result, encoding="utf-8")
-    log(f"완료: {out_path} (총 {len(result.strip())}자)")
+    name = f"transcribe_{now:%Y%m%d}_{now:%H%M%S}{now.microsecond // 1000:03d}{suffix}.txt"
+    path = audio.parent / name
+    path.write_text("\n".join(texts).strip() + "\n", encoding="utf-8")
+    return path
 
 
 def log(message: str) -> None:
