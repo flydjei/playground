@@ -251,7 +251,8 @@ class Transcriber:
         self.timeout = float(cfg.get("timeout_seconds", DEFAULT_TIMEOUT))
         self._last_request = 0.0
 
-    def _wait_for_rate_limit(self) -> None:
+    def wait_for_rate_limit(self) -> None:
+        """직전 요청 이후 request_interval_seconds 가 지날 때까지 기다린다."""
         if not self._last_request:
             return
         remain = self.interval - (time.monotonic() - self._last_request)
@@ -290,7 +291,7 @@ class Transcriber:
     def transcribe(self, chunk: Path, prev_tail: str) -> str:
         prompt = build_prompt(self.vocab, prev_tail)
         for attempt in range(1, self.max_retries + 1):
-            self._wait_for_rate_limit()
+            self.wait_for_rate_limit()
             self._last_request = time.monotonic()
             try:
                 return self._request(chunk, prompt)
@@ -347,6 +348,7 @@ def main() -> None:
         for i, chunk in enumerate(chunks, 1):
             start = (i - 1) * chunk_seconds
             end = min(i * chunk_seconds, duration)
+            transcriber.wait_for_rate_limit()  # 대기를 먼저 끝내고 '요청 중'을 표시
             log(f"  · 조각 {i}/{len(chunks)} ({_mmss(start)} ~ {_mmss(end)}) 요청 중…")
             prev_tail = texts[-1][-CONTEXT_TAIL_CHARS:] if texts else ""
             text = transcriber.transcribe(chunk, prev_tail)
