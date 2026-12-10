@@ -1,0 +1,7 @@
+{
+  "words": [
+    "가비아",
+    { "word": "IDC", "description": "인터넷 데이터 센터" },
+    { "word": "쿠버네티스", "description": "Kubernetes" }
+  ]
+}

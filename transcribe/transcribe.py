@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""
+오디오 파일(m4a, mp3)을 한국어 텍스트로 전사한다.
+
+사용법:
+    python transcribe.py <오디오파일>
+
+- config.json      : API 키 · 모델명 · 엔드포인트 (이 파일과 같은 폴더)
+- vocabulary.json  : 사용자 어휘 사전 (이 파일과 같은 폴더, 없으면 생략)
+- 결과는 화면에 출력하고, 오디오 파일과 같은 위치에 <파일명>.txt 로 저장한다.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+try:
+    from openai import OpenAI, APIStatusError, APIConnectionError, APITimeoutError, RateLimitError
+except ImportError:
+    sys.exit("openai 패키지가 필요합니다:  pip install openai")
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = SCRIPT_DIR / "config.json"
+VOCAB_PATH = SCRIPT_DIR / "vocabulary.json"
+
+SUPPORTED_EXTS = {".m4a", ".mp3"}
+
+# 기본값 (config.json 에서 덮어쓸 수 있음)
+DEFAULT_CHUNK_SECONDS = 360        # TPM 10K 기준 분당 약 6분 → 6분 단위로 분할
+DEFAULT_REQUEST_INTERVAL = 60      # 요청 사이 최소 간격(초) — 분당 1요청
+DEFAULT_MAX_RETRIES = 5
+CONTEXT_TAIL_CHARS = 200           # 앞 조각 끝부분을 다음 요청의 문맥으로 전달
+
+
+# ---------------------------------------------------------------- 설정 / 사전
+
+def load_config() -> dict:
+    if not CONFIG_PATH.exists():
+        sys.exit(f"설정 파일이 없습니다: {CONFIG_PATH}")
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        sys.exit(f"config.json 형식 오류: {e}")
+
+    missing = [k for k in ("api_key", "model", "base_url") if not cfg.get(k)]
+    if missing:
+        sys.exit(f"config.json 에 다음 값이 필요합니다: {', '.join(missing)}")
+    return cfg
+
+
+def load_vocabulary() -> list[str]:
+    """vocabulary.json 을 읽는다.
+
+    지원 형식:
+      ["용어1", "용어2"]
+      {"words": ["용어1", "용어2"]}
+      {"words": [{"word": "가비아", "description": "회사명"}]}
+    """
+    if not VOCAB_PATH.exists():
+        return []
+    try:
+        data = json.loads(VOCAB_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        sys.exit(f"vocabulary.json 형식 오류: {e}")
+
+    items = data.get("words", []) if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        sys.exit('vocabulary.json 은 목록이거나 {"words": [...]} 형식이어야 합니다.')
+
+    words: list[str] = []
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            words.append(item.strip())
+        elif isinstance(item, dict) and item.get("word"):
+            desc = item.get("description")
+            words.append(f"{item['word']} ({desc})" if desc else item["word"])
+    return words
+
+
+# ---------------------------------------------------------------- 오디오 처리
+
+def require_ffmpeg() -> None:
+    for tool in ("ffmpeg", "ffprobe"):
+        if shutil.which(tool) is None:
+            sys.exit(f"{tool} 이(가) 필요합니다. ffmpeg 를 설치하고 PATH 에 추가하세요.")
+
+
+def get_duration(path: Path) -> float:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True,
+    )
+    try:
+        return float(result.stdout.strip())
+    except ValueError:
+        sys.exit(f"오디오 길이를 읽을 수 없습니다: {path}\n{result.stderr.strip()}")
+
+
+def split_audio(path: Path, chunk_seconds: int, out_dir: Path) -> list[Path]:
+    """오디오를 chunk_seconds 단위 mp3 조각으로 나눈다.
+
+    m4a 도 mp3 로 변환하며, 음성 인식용으로 모노 16kHz 로 줄여 용량을 낮춘다.
+    """
+    duration = get_duration(path)
+    count = max(1, math.ceil(duration / chunk_seconds))
+    chunks: list[Path] = []
+    for i in range(count):
+        out = out_dir / f"chunk_{i:03d}.mp3"
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-ss", str(i * chunk_seconds), "-t", str(chunk_seconds),
+            "-i", str(path),
+            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
+            str(out),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            sys.exit(f"오디오 분할 실패 ({i + 1}/{count}): {result.stderr.strip()}")
+        chunks.append(out)
+    return chunks
+
+
+# ---------------------------------------------------------------- 프롬프트
+
+def build_prompt(vocab: list[str], prev_tail: str) -> str:
+    lines = [
+        "다음 오디오를 한국어로 정확하게 전사하세요.",
+        "- 들리는 말을 그대로 받아 적고, 요약·번역·해설을 하지 마세요.",
+        "- 화자 구분, 타임스탬프, 머리말·맺음말 없이 전사한 본문만 출력하세요.",
+        "- 문장 부호를 자연스럽게 넣고, 의미 단위로 줄을 바꾸세요.",
+        "- 말이 없는 구간은 출력하지 마세요.",
+    ]
+    if vocab:
+        lines.append("")
+        lines.append("아래 용어가 등장할 수 있습니다. 해당 발음이 들리면 이 표기를 그대로 사용하세요:")
+        lines.extend(f"- {w}" for w in vocab)
+    if prev_tail:
+        lines.append("")
+        lines.append("참고: 이 오디오는 앞 구간에 이어지며, 앞 구간은 다음과 같이 끝났습니다 (다시 출력하지 마세요):")
+        lines.append(f"…{prev_tail}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- API 호출
+
+class Transcriber:
+    def __init__(self, cfg: dict, vocab: list[str]):
+        self.client = OpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"].rstrip("/"))
+        self.model = cfg["model"]
+        self.vocab = vocab
+        self.api_mode = cfg.get("api_mode", "chat")  # "chat" | "transcriptions"
+        self.interval = float(cfg.get("request_interval_seconds", DEFAULT_REQUEST_INTERVAL))
+        self.max_retries = int(cfg.get("max_retries", DEFAULT_MAX_RETRIES))
+        self._last_request = 0.0
+
+    def _wait_for_rate_limit(self) -> None:
+        if not self._last_request:
+            return
+        remain = self.interval - (time.monotonic() - self._last_request)
+        if remain > 0:
+            print(f"  · 분당 토큰 한도(TPM) 대기 {remain:.0f}초…", file=sys.stderr)
+            time.sleep(remain)
+
+    def _request(self, chunk: Path, prompt: str) -> str:
+        if self.api_mode == "transcriptions":
+            with chunk.open("rb") as f:
+                res = self.client.audio.transcriptions.create(
+                    model=self.model, file=f, language="ko", prompt=prompt,
+                )
+            return (res.text or "").strip()
+
+        audio_b64 = base64.b64encode(chunk.read_bytes()).decode("ascii")
+        res = self.client.chat.completions.create(
+            model=self.model,
+            temperature=0,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "mp3"}},
+                ],
+            }],
+        )
+        return (res.choices[0].message.content or "").strip()
+
+    def transcribe(self, chunk: Path, prev_tail: str) -> str:
+        prompt = build_prompt(self.vocab, prev_tail)
+        for attempt in range(1, self.max_retries + 1):
+            self._wait_for_rate_limit()
+            self._last_request = time.monotonic()
+            try:
+                return self._request(chunk, prompt)
+            except RateLimitError as e:
+                wait = _retry_after(e) or self.interval
+                print(f"  · 요청 한도 초과(429), {wait:.0f}초 후 재시도 ({attempt}/{self.max_retries})",
+                      file=sys.stderr)
+            except (APIConnectionError, APITimeoutError) as e:
+                wait = min(10 * attempt, 60)
+                print(f"  · 연결 오류: {e}. {wait}초 후 재시도 ({attempt}/{self.max_retries})",
+                      file=sys.stderr)
+            except APIStatusError as e:
+                if e.status_code < 500:
+                    sys.exit(f"API 오류 {e.status_code}: {e.message}")
+                wait = min(10 * attempt, 60)
+                print(f"  · 서버 오류 {e.status_code}, {wait}초 후 재시도 ({attempt}/{self.max_retries})",
+                      file=sys.stderr)
+            if attempt < self.max_retries:
+                time.sleep(wait)
+                self._last_request = 0.0  # 이미 기다렸으므로 간격 대기 생략
+        sys.exit(f"전사 실패: {chunk.name} — 재시도 {self.max_retries}회 초과")
+
+
+def _retry_after(err: APIStatusError) -> float | None:
+    try:
+        value = err.response.headers.get("retry-after")
+        return float(value) if value else None
+    except (AttributeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- main
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        sys.exit("사용법: python transcribe.py <오디오파일(m4a|mp3)>")
+
+    audio = Path(sys.argv[1]).expanduser().resolve()
+    if not audio.is_file():
+        sys.exit(f"파일을 찾을 수 없습니다: {audio}")
+    if audio.suffix.lower() not in SUPPORTED_EXTS:
+        sys.exit(f"지원하지 않는 형식입니다: {audio.suffix} (m4a, mp3 만 지원)")
+
+    require_ffmpeg()
+    cfg = load_config()
+    vocab = load_vocabulary()
+    chunk_seconds = int(cfg.get("chunk_seconds", DEFAULT_CHUNK_SECONDS))
+
+    duration = get_duration(audio)
+    print(f"파일: {audio.name}  길이: {duration / 60:.1f}분  모델: {cfg['model']}"
+          f"  사전: {len(vocab)}개", file=sys.stderr)
+
+    transcriber = Transcriber(cfg, vocab)
+    texts: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="transcribe_") as tmp:
+        chunks = split_audio(audio, chunk_seconds, Path(tmp))
+        if len(chunks) > 1:
+            print(f"{chunk_seconds // 60}분 단위 {len(chunks)}개 조각으로 나눠 전사합니다.", file=sys.stderr)
+
+        for i, chunk in enumerate(chunks, 1):
+            start = (i - 1) * chunk_seconds
+            end = min(i * chunk_seconds, duration)
+            print(f"[{i}/{len(chunks)}] {_mmss(start)} ~ {_mmss(end)} 전사 중…", file=sys.stderr)
+            prev_tail = texts[-1][-CONTEXT_TAIL_CHARS:] if texts else ""
+            text = transcriber.transcribe(chunk, prev_tail)
+            if text:
+                texts.append(text)
+
+    result = "\n".join(texts).strip() + "\n"
+    out_path = audio.with_suffix(".txt")
+    out_path.write_text(result, encoding="utf-8")
+
+    print(result)
+    print(f"저장 완료: {out_path}", file=sys.stderr)
+
+
+def _mmss(seconds: float) -> str:
+    s = int(seconds)
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+if __name__ == "__main__":
+    main()
