@@ -27,7 +27,8 @@ python transcribe.py 회의록.m4a
 | `api_key` | ✔ | Google AI Studio API 키 |
 | `model` | ✔ | 모델명 (`gemini-3.5-transcribe`) |
 | `base_url` | ✔ | `https://generativelanguage.googleapis.com/v1beta/openai` |
-| `chunk_seconds` | | 분할 길이(초), 기본 360 (6분) |
+| `chunk_min_seconds` | | 조각 길이 하한(초), 기본 300 (5분) |
+| `chunk_max_seconds` | | 조각 길이 상한(초), 기본 330 (5분 30초) — 이 두 값 사이에서 가장 조용한 지점을 찾아 자른다 |
 | `request_interval_seconds` | | 요청 간 최소 간격(초), 기본 60 — TPM 10K 대응 |
 | `api_mode` | | `chat`(기본, chat/completions + input_audio) 또는 `transcriptions`(audio/transcriptions) |
 | `max_retries` | | 429 · 5xx · 연결 오류 재시도 횟수, 기본 5 |

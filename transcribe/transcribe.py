@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+from array import array
 import re
 import shutil
 import subprocess
@@ -35,7 +36,11 @@ VOCAB_PATH = SCRIPT_DIR / "vocabulary.txt"
 SUPPORTED_EXTS = {".m4a", ".mp3"}
 
 # 기본값 (config.json 에서 덮어쓸 수 있음)
-DEFAULT_CHUNK_SECONDS = 360        # TPM 10K 기준 분당 약 6분 → 6분 단위로 분할
+DEFAULT_CHUNK_MIN_SECONDS = 300    # 조각 길이 하한(5:00) — 이 구간 안의 가장 조용한 지점에서 자른다
+DEFAULT_CHUNK_MAX_SECONDS = 330    # 조각 길이 상한(5:30) — TPM 10K(약 6분)에 여유를 둠
+QUIET_RATE = 8000                  # 조용한 지점 탐색용 분석 샘플레이트(Hz)
+QUIET_FRAME_SECONDS = 0.05         # 소리 크기를 재는 단위(50ms)
+QUIET_SPAN_FRAMES = 8              # 이 프레임 수(400ms) 동안 평균이 가장 작은 곳을 고른다
 DEFAULT_REQUEST_INTERVAL = 60      # 요청 사이 최소 간격(초) — 분당 1요청
 DEFAULT_MAX_RETRIES = 5
 DEFAULT_TIMEOUT = 300               # 요청 한 건의 응답 대기 한도(초)
@@ -126,26 +131,76 @@ def get_duration(path: Path) -> float:
         sys.exit(f"오디오 길이를 읽을 수 없습니다: {path}\n{result.stderr.strip()}")
 
 
-def split_audio(path: Path, chunk_seconds: int, out_dir: Path) -> list[Path]:
-    """오디오를 chunk_seconds 단위 mp3 조각으로 나눈다.
+def _read_pcm(path: Path, start: float, length: float) -> array:
+    """start 부터 length 초를 모노 16bit PCM 샘플로 읽는다."""
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(path),
+        "-vn", "-ac", "1", "-ar", str(QUIET_RATE), "-f", "s16le", "-",
+    ]
+    result = subprocess.run(cmd, capture_output=True)
+    if result.returncode != 0:
+        sys.exit(f"오디오 분석 실패: {result.stderr.decode(errors='replace').strip()}")
+    samples = array("h")
+    samples.frombytes(result.stdout[: len(result.stdout) // 2 * 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    return samples
+
+
+def find_quiet_point(path: Path, lo: float, hi: float) -> float:
+    """lo~hi 초 사이에서 가장 조용한 400ms 구간의 가운데 시각을 돌려준다.
+
+    잡음 수준과 무관하게 '상대적으로 가장 조용한 곳'을 고르므로,
+    문장 사이 쉼이나 숨 쉬는 지점에서 자르게 된다.
+    """
+    samples = _read_pcm(path, lo, hi - lo)
+    frame = int(QUIET_RATE * QUIET_FRAME_SECONDS)
+    energies = [
+        sum(x * x for x in samples[i:i + frame])
+        for i in range(0, len(samples) - frame + 1, frame)
+    ]
+    if len(energies) < QUIET_SPAN_FRAMES:
+        return hi
+    window = sum(energies[:QUIET_SPAN_FRAMES])
+    best, best_i = window, 0
+    for i in range(1, len(energies) - QUIET_SPAN_FRAMES + 1):
+        window += energies[i + QUIET_SPAN_FRAMES - 1] - energies[i - 1]
+        if window < best:
+            best, best_i = window, i
+    return lo + (best_i + QUIET_SPAN_FRAMES / 2) * QUIET_FRAME_SECONDS
+
+
+def plan_cuts(path: Path, duration: float, min_sec: float, max_sec: float) -> list[tuple[float, float]]:
+    """(시작, 끝) 구간 목록. 각 조각은 min_sec~max_sec 사이의 조용한 지점에서 끝난다."""
+    segments: list[tuple[float, float]] = []
+    start = 0.0
+    while duration - start > max_sec:
+        cut = find_quiet_point(path, start + min_sec, start + max_sec)
+        segments.append((start, cut))
+        start = cut
+    segments.append((start, duration))
+    return segments
+
+
+def split_audio(path: Path, segments: list[tuple[float, float]], out_dir: Path) -> list[Path]:
+    """구간별 mp3 조각을 만든다.
 
     m4a 도 mp3 로 변환하며, 음성 인식용으로 모노 16kHz 로 줄여 용량을 낮춘다.
     """
-    duration = get_duration(path)
-    count = max(1, math.ceil(duration / chunk_seconds))
     chunks: list[Path] = []
-    for i in range(count):
+    for i, (start, end) in enumerate(segments):
         out = out_dir / f"chunk_{i:03d}.mp3"
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-ss", str(i * chunk_seconds), "-t", str(chunk_seconds),
+            "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
             "-i", str(path),
             "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
             str(out),
         ]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
-            sys.exit(f"오디오 분할 실패 ({i + 1}/{count}): {result.stderr.strip()}")
+            sys.exit(f"오디오 분할 실패 ({i + 1}/{len(segments)}): {result.stderr.strip()}")
         chunks.append(out)
     return chunks
 
@@ -156,6 +211,8 @@ def build_prompt(vocab: dict[str, list[str]], prev_tail: str) -> str:
     lines = [
         "다음 오디오를 한국어로 정확하게 전사하세요.",
         "- 들리는 말을 그대로 받아 적고, 요약·번역·해설을 하지 마세요.",
+        "- 오디오의 맨 처음부터 맨 끝까지 빠짐없이 전사하세요. 첫 문장과 마지막 문장도 생략하지 마세요.",
+        "- 오디오는 긴 녹음의 일부라서 말 도중에 시작하거나 끝날 수 있습니다. 잘린 말도 들리는 만큼 그대로 적으세요.",
         "- 화자 구분, 타임스탬프, 머리말·맺음말 없이 전사한 본문만 출력하세요.",
         "- 문장 부호를 자연스럽게 넣고, 의미 단위로 줄을 바꾸세요.",
         "- 말이 없는 구간은 출력하지 마세요.",
@@ -172,8 +229,12 @@ def build_prompt(vocab: dict[str, list[str]], prev_tail: str) -> str:
         lines.extend(f"- {t}" for t in plain)
     if prev_tail:
         lines.append("")
-        lines.append("참고: 이 오디오는 앞 구간에 이어지며, 앞 구간은 다음과 같이 끝났습니다 (다시 출력하지 마세요):")
-        lines.append(f"…{prev_tail}")
+        lines.append(
+            "참고: 이 오디오는 앞 구간에 바로 이어지며, 앞 구간의 전사는 아래 문장으로 끝났습니다. "
+            "이 문장은 문맥과 용어 표기를 맞추는 데만 참고하고 출력에 넣지 마세요. "
+            "이 오디오에서 들리는 말은 첫 마디부터 모두 전사해야 합니다."
+        )
+        lines.append(f"[앞 구간 끝] …{prev_tail}")
     return "\n".join(lines)
 
 
@@ -329,7 +390,10 @@ def main() -> None:
     require_ffmpeg()
     cfg = load_config()
     vocab = load_vocabulary()
-    chunk_seconds = int(cfg.get("chunk_seconds", DEFAULT_CHUNK_SECONDS))
+    min_sec = float(cfg.get("chunk_min_seconds", DEFAULT_CHUNK_MIN_SECONDS))
+    max_sec = float(cfg.get("chunk_max_seconds", DEFAULT_CHUNK_MAX_SECONDS))
+    if not 0 < min_sec < max_sec:
+        sys.exit("config.json: chunk_min_seconds 는 0보다 크고 chunk_max_seconds 보다 작아야 합니다.")
     log(f"  · 설정 읽음 — 모델: {cfg['model']}, 어휘 사전: {len(vocab)}개")
 
     log("[2/5] 오디오 분석 중…")
@@ -340,14 +404,15 @@ def main() -> None:
     texts: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="transcribe_") as tmp:
-        log(f"[3/5] 오디오 분할 중… ({chunk_seconds // 60}분 단위)")
-        chunks = split_audio(audio, chunk_seconds, Path(tmp))
+        log(f"[3/5] 오디오 분할 중… ({_mmss(min_sec)}~{_mmss(max_sec)} 사이 조용한 지점에서 자름)")
+        segments = plan_cuts(audio, duration, min_sec, max_sec)
+        if len(segments) > 1:
+            log("  · 분할 지점: " + ", ".join(_mmss(end) for _, end in segments[:-1]))
+        chunks = split_audio(audio, segments, Path(tmp))
         log(f"  · {len(chunks)}개 조각 준비 완료")
 
         log("[4/5] 전사 중…")
-        for i, chunk in enumerate(chunks, 1):
-            start = (i - 1) * chunk_seconds
-            end = min(i * chunk_seconds, duration)
+        for i, (chunk, (start, end)) in enumerate(zip(chunks, segments), 1):
             transcriber.wait_for_rate_limit()  # 대기를 먼저 끝내고 '요청 중'을 표시
             log(f"  · 조각 {i}/{len(chunks)} ({_mmss(start)} ~ {_mmss(end)}) 요청 중…")
             prev_tail = texts[-1][-CONTEXT_TAIL_CHARS:] if texts else ""
