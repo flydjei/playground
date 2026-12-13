@@ -1,2 +1,3 @@
 config.json
-transcribe_*.txt
+*_transcribe_*.txt
+*_transcribe_*_response.json
