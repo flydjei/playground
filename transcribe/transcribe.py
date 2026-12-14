@@ -10,8 +10,8 @@ Gemini Transcribe 1(gemini-transcribe-1)로 오디오 파일(m4a, mp3)을 한국
 - 결과는 오디오 파일과 같은 폴더에
   {원본파일명}_transcribe_{YYYYMMDD}_{hhmmss+밀리초}.txt 로 저장한다.
 
-흐름: Files API 로 오디오 업로드 → Interactions API 로 전사 요청(background) →
-완료될 때까지 상태 확인 → 결과 저장 → 업로드한 파일 삭제.
+흐름: Files API 로 오디오 업로드 → Interactions API 로 전사 요청 → 결과 저장 → 업로드한 파일 삭제.
+전사 요청은 기본적으로 동기 방식 + store=false 라서 서버에 전사 결과가 남지 않는다.
 표준 라이브러리만 사용한다 (추가 패키지 설치 불필요).
 """
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -39,9 +40,15 @@ MAX_FILE_BYTES = 2 * 1024 ** 3     # Files API 파일당 최대 2GB
 # 기본값 (config.json 에서 덮어쓸 수 있음)
 DEFAULT_MODE = "verbatim"
 DEFAULT_TIMEOUT = 300              # HTTP 요청 한 건의 응답 대기 한도(초)
+DEFAULT_TRANSCRIBE_TIMEOUT = 1200  # 동기 전사 요청의 응답 대기 한도(초) — 38분 녹음이 약 15초 걸림
 DEFAULT_POLL_INTERVAL = 5          # 전사 · 파일 처리 상태 확인 간격(초)
 DEFAULT_MAX_RETRIES = 5
 MIN_RATE_LIMIT_WAIT = 60           # 429 를 받으면 서버가 시간을 알려 주지 않는 한 최소 이만큼 기다림
+
+# 사용량 요약용 (공식 가격 · 토큰 기준, 유료 등급)
+AUDIO_TOKENS_PER_SECOND = 25
+PRICE_INPUT_PER_M = 1.25           # USD / 100만 입력 토큰
+PRICE_OUTPUT_PER_M = 7.50          # USD / 100만 출력 토큰
 
 
 # ---------------------------------------------------------------- 출력
@@ -53,26 +60,56 @@ def log(message: str) -> None:
 class StatusLine:
     """터미널의 한 줄을 계속 덮어쓰며 진행 상황을 보여 주고, 끝나면 지운다.
 
+    줄 지우기는 ANSI 명령(ESC[K)을 쓰므로 공백이 남지 않는다.
     터미널이 아닌 곳(파일로 리다이렉트 등)에서는 아무것도 출력하지 않는다.
     """
 
     def __init__(self) -> None:
         self.enabled = sys.stdout.isatty()
-        self.width = 0
+        self.shown = False
+        self.lock = threading.Lock()
 
     def update(self, text: str) -> None:
         if not self.enabled:
             return
-        # 한글은 두 칸을 차지하므로 넉넉히 계산해, 이전 글자가 남지 않게 공백으로 덮는다
-        self.width = max(self.width, sum(2 if ord(c) > 0x2E80 else 1 for c in text))
-        sys.stdout.write("\r" + text.ljust(self.width))
-        sys.stdout.flush()
+        with self.lock:
+            sys.stdout.write("\r\033[K" + text)
+            sys.stdout.flush()
+            self.shown = True
 
     def clear(self) -> None:
-        if self.enabled and self.width:
-            sys.stdout.write("\r" + " " * self.width + "\r")
-            sys.stdout.flush()
-            self.width = 0
+        with self.lock:
+            if self.enabled and self.shown:
+                sys.stdout.write("\r\033[K")
+                sys.stdout.flush()
+                self.shown = False
+
+
+class ElapsedTicker:
+    """응답을 기다리는 동안 다른 스레드에서 경과 시간을 1초마다 갱신해 보여 준다."""
+
+    def __init__(self, label: str):
+        self.label = label
+        self.status = StatusLine()
+        self.stop = threading.Event()
+        self.started = time.monotonic()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        while not self.stop.is_set():
+            self.status.update(f"{self.label} 경과 {_mmss(time.monotonic() - self.started)}")
+            self.stop.wait(1)
+
+    def __enter__(self) -> "ElapsedTicker":
+        if self.status.enabled:
+            self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop.set()
+        if self.thread.is_alive():
+            self.thread.join()
+        self.status.clear()
 
 
 def _mmss(seconds: float) -> str:
@@ -113,6 +150,7 @@ def load_config() -> dict:
     if mode not in MODES:
         raise TranscribeError(f"config.json: mode 는 {' 또는 '.join(MODES)} 이어야 합니다 (현재: {mode})")
     cfg["mode"] = mode
+    cfg["background"] = bool(cfg.get("background", False))
     return cfg
 
 
@@ -148,11 +186,13 @@ def load_vocabulary() -> list[str]:
 class ApiError(Exception):
     """HTTP 오류 응답. status 가 None 이면 연결 · 시간 초과 오류."""
 
-    def __init__(self, status: int | None, message: str, retry_after: float | None = None):
+    def __init__(self, status: int | None, message: str, retry_after: float | None = None,
+                 timed_out: bool = False):
         super().__init__(message)
         self.status = status
         self.message = message
         self.retry_after = retry_after
+        self.timed_out = timed_out
 
 
 class Api:
@@ -165,13 +205,13 @@ class Api:
     # ---- 저수준 요청
 
     def _send(self, method: str, url: str, body=None, headers: dict | None = None,
-              want_headers: bool = False):
+              want_headers: bool = False, timeout: float | None = None):
         req = urllib.request.Request(url, data=body, method=method, headers={
             "x-goog-api-key": self.api_key,
             **(headers or {}),
         })
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as res:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as res:
                 raw = res.read()
                 data = json.loads(raw.decode("utf-8")) if raw.strip() else {}
                 return (data, res.headers) if want_headers else data
@@ -190,18 +230,27 @@ class Api:
                 retry_after = None
             raise ApiError(e.code, message.strip(), retry_after) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            raise ApiError(None, str(getattr(e, "reason", e))) from None
+            reason = getattr(e, "reason", e)
+            timed_out = isinstance(reason, TimeoutError) or "timed out" in str(reason)
+            raise ApiError(None, str(reason), timed_out=timed_out) from None
         except json.JSONDecodeError:
             raise ApiError(None, "응답을 JSON 으로 읽을 수 없습니다") from None
 
     def request(self, method: str, url: str, body=None, headers: dict | None = None,
-                want_headers: bool = False, what: str = "요청"):
-        """재시도(429 · 5xx · 연결 오류)를 포함한 요청. 그 밖의 오류는 바로 ApiError."""
+                want_headers: bool = False, what: str = "요청", timeout: float | None = None,
+                retry_timeout: bool = True):
+        """재시도(429 · 5xx · 연결 오류)를 포함한 요청. 그 밖의 오류는 바로 ApiError.
+
+        retry_timeout=False 이면 응답 대기 시간 초과는 다시 시도하지 않는다
+        (오래 걸리는 동기 전사를 같은 한도로 반복해 봐야 또 초과하므로).
+        """
         for attempt in range(1, self.max_retries + 1):
             try:
                 payload = body() if callable(body) else body  # 스트림은 재시도마다 새로 연다
-                return self._send(method, url, payload, headers, want_headers)
+                return self._send(method, url, payload, headers, want_headers, timeout)
             except ApiError as e:
+                if e.timed_out and not retry_timeout:
+                    raise
                 if e.status == 429:
                     wait = e.retry_after if e.retry_after else MIN_RATE_LIMIT_WAIT
                     reason = "요청 한도 초과(429)"
@@ -217,11 +266,12 @@ class Api:
                 time.sleep(wait)
         raise AssertionError("unreachable")
 
-    def json_request(self, method: str, path_or_url: str, payload: dict | None = None, what: str = "요청"):
+    def json_request(self, method: str, path_or_url: str, payload: dict | None = None, what: str = "요청",
+                     **kwargs):
         url = path_or_url if path_or_url.startswith("http") else f"{self.base_url}/{path_or_url.lstrip('/')}"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
         headers = {"Content-Type": "application/json"} if payload is not None else {}
-        return self.request(method, url, body, headers, what=what)
+        return self.request(method, url, body, headers, what=what, **kwargs)
 
     # ---- Files API
 
@@ -285,6 +335,9 @@ class Api:
     def delete_file(self, name: str) -> None:
         self._send("DELETE", f"{self.base_url}/{name}")
 
+    def delete_interaction(self, iid: str) -> None:
+        self._send("DELETE", f"{self.base_url}/{_interaction_path(iid)}")
+
 
 class ProgressReader:
     """업로드하는 파일을 읽으면서 진행률을 한 줄로 보여 준다 (파일 전체를 메모리에 올리지 않음)."""
@@ -315,46 +368,81 @@ class ProgressReader:
 FINISHED = {"completed", "failed", "cancelled", "canceled", "expired", "incomplete"}
 
 
-def start_transcription(api: Api, cfg: dict, file: dict, mime_type: str, vocab: list[str]) -> dict:
+def _interaction_path(iid: str) -> str:
+    return iid if iid.startswith("interactions/") else f"interactions/{iid}"
+
+
+def transcribe(api: Api, cfg: dict, file: dict, mime_type: str, vocab: list[str],
+               created: dict) -> dict:
+    """전사를 요청하고, 끝난 interaction 을 돌려준다.
+
+    - 기본(동기): store=false 로 보내 응답에서 바로 결과를 받는다. 서버에 아무것도 남지 않는다.
+    - background=true: 서버가 뒤에서 처리하고 id 로 진행 상태를 확인한다.
+      이 방식은 서버 저장(store)이 필요하므로, 결과를 받은 뒤 run() 에서 기록을 삭제한다.
+      중간에 멈춰도 지울 수 있도록 만들어진 interaction 의 id 를 created 에 바로 기록한다.
+    """
     transcription_config: dict = {
         "language_codes": LANGUAGE_CODES,
         "mode": {"type": cfg["mode"]},
     }
     if vocab:
         transcription_config["custom_vocabulary"] = vocab
-    payload = {
+    payload: dict = {
         "model": cfg["model"],
         "input": [{"type": "audio", "uri": file["uri"], "mime_type": file.get("mimeType", mime_type)}],
         "generation_config": {"transcription_config": transcription_config},
-        "background": True,  # 긴 녹음에서 HTTP 응답 대기 시간 초과를 피함 (공식 권장)
     }
-    try:
-        return api.json_request("POST", "interactions", payload, what="전사 요청")
-    except ApiError as e:
-        if e.status == 400 and "background" in e.message.lower():
-            log("  · background 요청이 거부되어 일반 요청으로 다시 보냅니다 (끝날 때까지 응답을 기다림)")
-            payload.pop("background")
-            return api.json_request("POST", "interactions", payload, what="전사 요청")
-        raise
 
+    if not cfg["background"]:
+        payload["store"] = False
+        timeout = float(cfg.get("transcribe_timeout_seconds", DEFAULT_TRANSCRIBE_TIMEOUT))
+        try:
+            with ElapsedTicker("  · 전사 중…"):
+                return api.json_request("POST", "interactions", payload, what="전사 요청",
+                                        timeout=timeout, retry_timeout=False)
+        except ApiError as e:
+            if e.timed_out:
+                raise TranscribeError(
+                    f"전사 응답을 {_mmss(timeout)} 안에 받지 못했습니다. config.json 의 "
+                    "transcribe_timeout_seconds 를 늘리거나 \"background\": true 로 바꿔 보세요.") from None
+            raise
 
-def wait_transcription(api: Api, interaction: dict, poll: float) -> dict:
-    """status 가 끝 상태가 될 때까지 interactions.get 으로 확인한다."""
+    payload["background"] = True
+    interaction = api.json_request("POST", "interactions", payload, what="전사 요청")
+    created["id"] = interaction.get("id")
+    poll = float(cfg.get("poll_interval_seconds", DEFAULT_POLL_INTERVAL))
     status = StatusLine()
     started = time.monotonic()
     try:
         while str(interaction.get("status", "completed")).lower() not in FINISHED:
-            iid = interaction.get("id") or interaction.get("name")
+            iid = interaction.get("id")
             if not iid:
                 raise TranscribeError(f"전사 요청 응답에 id 가 없습니다: {str(interaction)[:300]}")
             status.update(f"  · 전사 중… 경과 {_mmss(time.monotonic() - started)}"
                           f" (상태: {interaction.get('status')})")
             time.sleep(poll)
-            path = iid if iid.startswith("interactions/") else f"interactions/{iid}"
-            interaction = api.json_request("GET", path, what="진행 상태 확인")
+            interaction = api.json_request("GET", _interaction_path(iid), what="진행 상태 확인")
     finally:
         status.clear()
     return interaction
+
+
+def usage_summary(interaction: dict) -> str:
+    """응답의 usage 로 오디오 길이 · 토큰 수 · 예상 비용(유료 등급 기준)을 한 줄로 만든다."""
+    usage = interaction.get("usage")
+    if not isinstance(usage, dict):
+        return ""
+    total_in = int(usage.get("total_input_tokens") or 0)
+    total_out = int(usage.get("total_output_tokens") or 0)
+    audio = sum(int(m.get("tokens") or 0) for m in usage.get("input_tokens_by_modality") or []
+                if isinstance(m, dict) and m.get("modality") == "audio")
+    cost = total_in / 1e6 * PRICE_INPUT_PER_M + total_out / 1e6 * PRICE_OUTPUT_PER_M
+    parts = []
+    if audio:
+        parts.append(f"오디오 약 {_mmss(audio / AUDIO_TOKENS_PER_SECOND)}")
+    parts.append(f"입력 {total_in:,} / 출력 {total_out:,} 토큰")
+    parts.append(f"약 ${cost:.2f}")
+    return ", ".join(parts)
 
 
 def extract_text(interaction: dict) -> str | None:
@@ -394,12 +482,13 @@ def run(audio: Path) -> None:
     poll = float(cfg.get("poll_interval_seconds", DEFAULT_POLL_INTERVAL))
     mime_type = MIME_TYPES[audio.suffix.lower()]
     log(f"  · 모델: {cfg['model']}, 모드: {cfg['mode']}, 언어: {', '.join(LANGUAGE_CODES)}, "
-        f"어휘 사전: {len(vocab)}개")
+        f"어휘 사전: {len(vocab)}개, 요청: {'background' if cfg['background'] else '동기(서버 저장 안 함)'}")
     if audio.stat().st_size > MAX_FILE_BYTES:
         raise TranscribeError("파일이 2GB 를 넘어 업로드할 수 없습니다.")
 
     api = Api(cfg)
     file: dict | None = None
+    created: dict = {}  # background 방식에서 만들어진 서버 기록의 id
     try:
         log("[2/4] 오디오 업로드 중…")
         started = time.monotonic()
@@ -409,8 +498,7 @@ def run(audio: Path) -> None:
 
         log("[3/4] 전사 중…")
         started = time.monotonic()
-        interaction = start_transcription(api, cfg, file, mime_type, vocab)
-        interaction = wait_transcription(api, interaction, poll)
+        interaction = transcribe(api, cfg, file, mime_type, vocab, created)
         state = str(interaction.get("status", "completed")).lower()
         if state != "completed":
             detail = interaction.get("error") or interaction.get("status_details") or ""
@@ -424,12 +512,21 @@ def run(audio: Path) -> None:
             raise TranscribeError(
                 f"응답에서 전사 텍스트를 찾지 못했습니다. 받은 응답을 저장했습니다: {dump}")
         log(f"  · 전사 완료 ({_mmss(time.monotonic() - started)}, {len(text)}자)")
+        summary = usage_summary(interaction)
+        if summary:
+            log(f"  · 사용량: {summary}")
 
         log("[4/4] 결과 저장 중…")
         out = output_path(audio)
         out.write_text(text + "\n", encoding="utf-8")
         log(f"완료: {out}")
     finally:
+        if created.get("id"):
+            try:
+                api.delete_interaction(created["id"])
+            except ApiError:
+                log(f"  · 참고: 서버의 전사 기록을 지우지 못했습니다 ({created['id']}). "
+                    "AI Studio 로그에서 지울 수 있습니다.")
         if file and file.get("name"):
             try:
                 api.delete_file(file["name"])
